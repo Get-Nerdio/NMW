@@ -22,37 +22,52 @@ $HostPool = Get-AzResource -ResourceId $HostpoolID
 $HostPoolResourceGroupName = $HostPool.ResourceGroupName
 $HostPoolName = $Hostpool.Name
 
-Write-output "Detecting session host type"
-$VM = Get-AzVM -Name $AzureVMName -ResourceGroupName $AzureResourceGroupName -ErrorAction SilentlyContinue
-$IsAzureLocal = $false
-if (!$VM) {
-    $AzureLocalVM = Get-AzStackHCIVMVirtualMachine -Name $AzureVMName -ResourceGroupName $AzureResourceGroupName -ErrorAction SilentlyContinue
+function Test-AzureLocalSessionHost {
+    param(
+        [Parameter(Mandatory = $true)][string]$VMName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroupName
+    )
+
+    $VM = Get-AzVM -Name $VMName -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue
+    if ($VM) {
+        return $false
+    }
+
+    $AzureLocalVM = Get-AzStackHCIVMVirtualMachine -Name $VMName -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue
     if ($AzureLocalVM) {
-        $IsAzureLocal = $true
-        Write-output "Session host $AzureVMName is an Azure Local VM"
+        return $true
     }
-    else {
-        Throw "VM $AzureVMName was not found in resource group $AzureResourceGroupName, neither as an Azure VM nor as an Azure Local VM"
-    }
+
+    Throw "VM $VMName was not found in resource group $ResourceGroupName, neither as an Azure VM nor as an Azure Local VM"
+}
+
+Write-Output "Detecting session host type"
+$IsAzureLocal = Test-AzureLocalSessionHost -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName
+if ($IsAzureLocal) {
+    Write-Output "Session host $AzureVMName is an Azure Local VM"
 }
 else {
-    Write-output "Session host $AzureVMName is an Azure VM"
+    Write-Output "Session host $AzureVMName is an Azure VM"
 }
 
 function Invoke-SessionHostScript {
     param(
         [Parameter(Mandatory = $true)][string]$Script,
-        [Parameter(Mandatory = $true)][string]$Label
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$VMName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroupName,
+        [string]$Location,
+        [switch]$IsAzureLocal
     )
 
     if ($IsAzureLocal) {
         $RunCommandName = 'nmw-' + ($Label.ToLower() -replace '[^a-z0-9]+', '-')
 
-        write-output "${Label}: executing Arc run command on $AzureVMName"
+        Write-Output "${Label}: executing Arc run command on $VMName"
         try {
-            $RunCommand = New-AzConnectedMachineRunCommand -ResourceGroupName $AzureResourceGroupName -MachineName $AzureVMName -RunCommandName $RunCommandName -Location $AzureRegionName -SourceScript $Script -TimeoutInSecond 3600
+            $RunCommand = New-AzConnectedMachineRunCommand -ResourceGroupName $ResourceGroupName -MachineName $VMName -RunCommandName $RunCommandName -Location $Location -SourceScript $Script -TimeoutInSecond 3600
 
-            Write-output "Output from RunCommand:"
+            Write-Output "Output from RunCommand:"
             $RunCommand.InstanceViewOutput
             if ($RunCommand.InstanceViewExecutionState -ne 'Succeeded') {
                 Throw "${Label}: run command did not complete successfully (state: $($RunCommand.InstanceViewExecutionState)). $($RunCommand.InstanceViewExecutionMessage) $($RunCommand.InstanceViewError)"
@@ -62,51 +77,66 @@ function Invoke-SessionHostScript {
             }
         }
         finally {
-            Remove-AzConnectedMachineRunCommand -ResourceGroupName $AzureResourceGroupName -MachineName $AzureVMName -RunCommandName $RunCommandName -ErrorAction SilentlyContinue | Out-Null
+            Remove-AzConnectedMachineRunCommand -ResourceGroupName $ResourceGroupName -MachineName $VMName -RunCommandName $RunCommandName -ErrorAction SilentlyContinue | Out-Null
         }
     }
     else {
-        $ScriptPath = ".\$Label-$AzureVMName.ps1"
+        $ScriptPath = ".\$Label-$VMName.ps1"
         $Script | Out-File $ScriptPath
 
         # Execute local script on remote VM
-        write-output "${Label}: executing run command on $AzureVMName"
-        $RunCommand = Invoke-AzVMRunCommand -ResourceGroupName $AzureResourceGroupName -VMName "$AzureVMName" -CommandId 'RunPowerShellScript' -ScriptPath $ScriptPath
+        Write-Output "${Label}: executing run command on $VMName"
+        $RunCommand = Invoke-AzVMRunCommand -ResourceGroupName $ResourceGroupName -VMName "$VMName" -CommandId 'RunPowerShellScript' -ScriptPath $ScriptPath
 
         #Check for errors
         $errors = $RunCommand.Value | ? Code -eq 'ComponentStatus/StdErr/succeeded'
         if ($errors.message) {
             Throw "${Label}: error output from run command. $($errors.message)"
         }
-        Write-output "Output from RunCommand:"
+        Write-Output "Output from RunCommand:"
         $RunCommand.Value | ? Code -eq 'ComponentStatus/StdOut/succeeded' | select message -ExpandProperty message
     }
 }
 
 function Restart-SessionHostVm {
+    param(
+        [Parameter(Mandatory = $true)][string]$VMName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroupName,
+        [switch]$IsAzureLocal,
+        [switch]$WaitArcAgentConnected
+    )
+
     if ($IsAzureLocal) {
-        write-output "Restarting Azure Local VM $AzureVMName"
-        Restart-AzStackHCIVMVirtualMachine -Name $AzureVMName -ResourceGroupName $AzureResourceGroupName | Out-Null
-        write-output "Azure Local VM restart completed"
+        Write-Output "Restarting Azure Local VM $VMName"
+        Restart-AzStackHCIVMVirtualMachine -Name $VMName -ResourceGroupName $ResourceGroupName | Out-Null
+        Write-Output "Azure Local VM restart completed"
+        if ($WaitArcAgentConnected) {
+            Wait-ArcAgentConnected -VMName $VMName -ResourceGroupName $ResourceGroupName
+        }
     }
     else {
-        Restart-AzVM -ResourceGroupName $AzureResourceGroupName -Name $AzureVMName
+        Restart-AzVM -ResourceGroupName $ResourceGroupName -Name $VMName
     }
 }
 
 function Wait-ArcAgentConnected {
-    write-output "Waiting for Azure Arc agent on $AzureVMName to reconnect"
+    param(
+        [Parameter(Mandatory = $true)][string]$VMName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroupName
+    )
+
+    Write-Output "Waiting for Azure Arc agent on $VMName to reconnect"
     Start-Sleep -Seconds 60
     $Deadline = (Get-Date).AddMinutes(20)
     do {
-        $AgentStatus = (Get-AzConnectedMachine -Name $AzureVMName -ResourceGroupName $AzureResourceGroupName -ErrorAction SilentlyContinue).Status
+        $AgentStatus = (Get-AzConnectedMachine -Name $VMName -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue).Status
         if ($AgentStatus -ne 'Connected') { Start-Sleep -Seconds 15 }
     } while ($AgentStatus -ne 'Connected' -and (Get-Date) -lt $Deadline)
 
     if ($AgentStatus -ne 'Connected') {
-        Throw "Azure Arc agent on $AzureVMName did not reconnect after restart. Last status: $AgentStatus"
+        Throw "Azure Arc agent on $VMName did not reconnect after restart. Last status: $AgentStatus"
     }
-    write-output "Azure Arc agent is connected"
+    Write-Output "Azure Arc agent is connected"
 }
 
 $Script = @"
@@ -134,10 +164,10 @@ Foreach (`$guid in `$AgentGuids) {
 "@
 
 write-output "Execute uninstall script on remote VM"
-Invoke-SessionHostScript -Script $Script -Label 'Uninstall-AVDAgent'
+Invoke-SessionHostScript -Script $Script -Label 'Uninstall-AVDAgent' -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName -Location $AzureRegionName -IsAzureLocal:$IsAzureLocal
 
 write-output "Restarting VM after uninstall"
-Restart-SessionHostVm
+Restart-SessionHostVm -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName -IsAzureLocal:$IsAzureLocal -WaitArcAgentConnected
 
 $SessionHost = Get-AzWvdSessionHost -HostPoolName $hostpoolname -ResourceGroupName $HostPoolResourceGroupName | ? name -match $azureVMName
 Remove-AzWvdSessionHost -ResourceGroupName $HostPoolResourceGroupName -HostPoolName $HostPoolName -Name ($SessionHost.name -split '/')[1]
@@ -179,15 +209,11 @@ Write-Output "Installing RD Infra Agent on VM Complete. Exit code=`$sts"
 Write-output `$log
 "@
 
-if ($IsAzureLocal) {
-    Wait-ArcAgentConnected
-}
-
 write-output "Execute reinstall script on remote VM"
-Invoke-SessionHostScript -Script $Script -Label 'Reinstall-AVDAgent'
+Invoke-SessionHostScript -Script $Script -Label 'Reinstall-AVDAgent' -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName -Location $AzureRegionName -IsAzureLocal:$IsAzureLocal
 
 write-output "Restarting VM after reinstall"
-Restart-SessionHostVm
+Restart-SessionHostVm -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName -IsAzureLocal:$IsAzureLocal
 
 # re-assigning user
 if ($SessionHost.assigneduser) {
