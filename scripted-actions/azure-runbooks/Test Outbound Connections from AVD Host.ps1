@@ -14,8 +14,8 @@
     so it can test network access to the scripted actions storage account.
 
     Urls tested include:
-    - https://query.prod.cms.rt.microsoft.com/cms/api/am/binary/RWrmXv (AVD Agent download) 
-    - https://query.prod.cms.rt.microsoft.com/cms/api/am/binary/RWrxrH (AVD Bootloader download)
+    - https://go.microsoft.com/fwlink/?linkid=2310011 (AVD Agent download) 
+    - https://go.microsoft.com/fwlink/?linkid=2311028 (AVD Bootloader download)
     - https://login.microsoftonline.com (Azure AD login)
     - https://catalogartifact.azureedge.net (Azure catalog artifact)
     - https://gcs.prod.monitoring.core.windows.net (Azure monitoring)
@@ -60,8 +60,8 @@ param (
 $TLS12Protocol = [System.Net.SecurityProtocolType] 'Ssl3, Tls12'
 [System.Net.ServicePointManager]::SecurityProtocol = $TLS12Protocol
 $RequiredAvdUrls =  @(
-                        'https://query.prod.cms.rt.microsoft.com/cms/api/am/binary/RWrmXv'
-                        'https://query.prod.cms.rt.microsoft.com/cms/api/am/binary/RWrxrH'
+                        'https://go.microsoft.com/fwlink/?linkid=2310011'
+                        'https://go.microsoft.com/fwlink/?linkid=2311028'
                         'https://login.microsoftonline.com'
                         'https://catalogartifact.azureedge.net'
                         'https://gcs.prod.monitoring.core.windows.net'

@@ -24,8 +24,8 @@ $HostPool = Get-AzResource -ResourceId $HostpoolID
 $HostPoolResourceGroupName = $HostPool.ResourceGroupName
 $HostPoolName = $Hostpool.Name
 
-$AvdAgentUrl = 'https://query.prod.cms.rt.microsoft.com/cms/api/am/binary/RWrmXv'
-$BootLoaderUrl = 'https://query.prod.cms.rt.microsoft.com/cms/api/am/binary/RWrxrH'
+$AvdAgentUrl = 'https://go.microsoft.com/fwlink/?linkid=2310011'
+$BootLoaderUrl = 'https://go.microsoft.com/fwlink/?linkid=2311028'
 
 $AvdAgentFilename = "Microsoft.RDInfra.RDAgent.Installer.msi"
 $AgentBootLoaderFilename = "Microsoft.RDInfra.RDAgentBootLoader.Installer.msi"
