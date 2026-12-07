@@ -1,4 +1,4 @@
-#description: Reinstalls the RDAgent on target VM
+#description: Reinstalls the RDAgent on target VM. Supports Azure and Azure Local session hosts.
 #tags: Nerdio, Preview
 
 <#
@@ -7,6 +7,10 @@ Notes:
 This scripted action is intended to be used with Nerdio's Auto-heal feature. It uninstalls
 the RDAgent, removes the VM from the host pool, reinstalls the RDAgent, and adds the host
 back to the host pool. 
+
+Supports both Azure VMs and Azure Local session hosts. Azure Local hosts are managed with the
+Az.ConnectedMachine (Arc run commands) and Az.StackHCIVM (VM restart) PowerShell modules.
+Both modules must be available in the Automation Account for the selected runtime.
 
 This script is compatible with the ARM version of AVD (Spring 2020), and is not compatible with 
 v1 (Fall 2019) Azure WVD.
@@ -17,6 +21,123 @@ Write-output "Getting Host Pool Information"
 $HostPool = Get-AzResource -ResourceId $HostpoolID
 $HostPoolResourceGroupName = $HostPool.ResourceGroupName
 $HostPoolName = $Hostpool.Name
+
+function Test-AzureLocalSessionHost {
+    param(
+        [Parameter(Mandatory = $true)][string]$VMName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroupName
+    )
+
+    $VM = Get-AzVM -Name $VMName -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue
+    if ($VM) {
+        return $false
+    }
+
+    $AzureLocalVM = Get-AzStackHCIVMVirtualMachine -Name $VMName -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue
+    if ($AzureLocalVM) {
+        return $true
+    }
+
+    Throw "VM $VMName was not found in resource group $ResourceGroupName, neither as an Azure VM nor as an Azure Local VM"
+}
+
+Write-Output "Detecting session host type"
+$IsAzureLocal = Test-AzureLocalSessionHost -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName
+if ($IsAzureLocal) {
+    Write-Output "Session host $AzureVMName is an Azure Local VM"
+}
+else {
+    Write-Output "Session host $AzureVMName is an Azure VM"
+}
+
+function Invoke-SessionHostScript {
+    param(
+        [Parameter(Mandatory = $true)][string]$Script,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$VMName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroupName,
+        [string]$Location,
+        [switch]$IsAzureLocal
+    )
+
+    if ($IsAzureLocal) {
+        $RunCommandName = 'nmw-' + ($Label.ToLower() -replace '[^a-z0-9]+', '-')
+
+        Write-Output "${Label}: executing Arc run command on $VMName"
+        try {
+            $RunCommand = New-AzConnectedMachineRunCommand -ResourceGroupName $ResourceGroupName -MachineName $VMName -RunCommandName $RunCommandName -Location $Location -SourceScript $Script -TimeoutInSecond 3600
+
+            Write-Output "Output from RunCommand:"
+            $RunCommand.InstanceViewOutput
+            if ($RunCommand.InstanceViewExecutionState -ne 'Succeeded') {
+                Throw "${Label}: run command did not complete successfully (state: $($RunCommand.InstanceViewExecutionState)). $($RunCommand.InstanceViewExecutionMessage) $($RunCommand.InstanceViewError)"
+            }
+            if ($RunCommand.InstanceViewError) {
+                Throw "${Label}: error output from run command. $($RunCommand.InstanceViewError)"
+            }
+        }
+        finally {
+            Remove-AzConnectedMachineRunCommand -ResourceGroupName $ResourceGroupName -MachineName $VMName -RunCommandName $RunCommandName -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+    else {
+        $ScriptPath = ".\$Label-$VMName.ps1"
+        $Script | Out-File $ScriptPath
+
+        # Execute local script on remote VM
+        Write-Output "${Label}: executing run command on $VMName"
+        $RunCommand = Invoke-AzVMRunCommand -ResourceGroupName $ResourceGroupName -VMName "$VMName" -CommandId 'RunPowerShellScript' -ScriptPath $ScriptPath
+
+        #Check for errors
+        $errors = $RunCommand.Value | ? Code -eq 'ComponentStatus/StdErr/succeeded'
+        if ($errors.message) {
+            Throw "${Label}: error output from run command. $($errors.message)"
+        }
+        Write-Output "Output from RunCommand:"
+        $RunCommand.Value | ? Code -eq 'ComponentStatus/StdOut/succeeded' | select message -ExpandProperty message
+    }
+}
+
+function Restart-SessionHostVm {
+    param(
+        [Parameter(Mandatory = $true)][string]$VMName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroupName,
+        [switch]$IsAzureLocal,
+        [switch]$WaitArcAgentConnected
+    )
+
+    if ($IsAzureLocal) {
+        Write-Output "Restarting Azure Local VM $VMName"
+        Restart-AzStackHCIVMVirtualMachine -Name $VMName -ResourceGroupName $ResourceGroupName | Out-Null
+        Write-Output "Azure Local VM restart completed"
+        if ($WaitArcAgentConnected) {
+            Wait-ArcAgentConnected -VMName $VMName -ResourceGroupName $ResourceGroupName
+        }
+    }
+    else {
+        Restart-AzVM -ResourceGroupName $ResourceGroupName -Name $VMName
+    }
+}
+
+function Wait-ArcAgentConnected {
+    param(
+        [Parameter(Mandatory = $true)][string]$VMName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroupName
+    )
+
+    Write-Output "Waiting for Azure Arc agent on $VMName to reconnect"
+    Start-Sleep -Seconds 60
+    $Deadline = (Get-Date).AddMinutes(20)
+    do {
+        $AgentStatus = (Get-AzConnectedMachine -Name $VMName -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue).Status
+        if ($AgentStatus -ne 'Connected') { Start-Sleep -Seconds 15 }
+    } while ($AgentStatus -ne 'Connected' -and (Get-Date) -lt $Deadline)
+
+    if ($AgentStatus -ne 'Connected') {
+        Throw "Azure Arc agent on $VMName did not reconnect after restart. Last status: $AgentStatus"
+    }
+    Write-Output "Azure Arc agent is connected"
+}
 
 $Script = @"
 `$tempFolder = [environment]::GetEnvironmentVariable('TEMP', 'Machine')
@@ -42,24 +163,11 @@ Foreach (`$guid in `$AgentGuids) {
 }
 "@
 
-$VM = get-azvm -VMName $azureVMName
-
-$Script | Out-File ".\Uninstall-AVDAgent-$($vm.Name).ps1"
-
-    # Execute local script on remote VM
 write-output "Execute uninstall script on remote VM"
-$RunCommand = Invoke-AzVMRunCommand -ResourceGroupName $vm.ResourceGroupName -VMName "$AzureVMName" -CommandId 'RunPowerShellScript' -ScriptPath ".\Uninstall-AVDAgent-$($vm.Name).ps1"
-
-#Check for errors
-$errors = $RunCommand.Value | ? Code -eq 'ComponentStatus/StdErr/succeeded'
-if ($errors.message) {
-    Throw "Error when uninstalling RD components. $($errors.message)"
-}
-Write-output "Output from RunCommand:"
-$RunCommand.Value | ? Code -eq 'ComponentStatus/StdOut/succeeded' | select message -ExpandProperty message
+Invoke-SessionHostScript -Script $Script -Label 'Uninstall-AVDAgent' -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName -Location $AzureRegionName -IsAzureLocal:$IsAzureLocal
 
 write-output "Restarting VM after uninstall"
-$vm | Restart-AzVM 
+Restart-SessionHostVm -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName -IsAzureLocal:$IsAzureLocal -WaitArcAgentConnected
 
 $SessionHost = Get-AzWvdSessionHost -HostPoolName $hostpoolname -ResourceGroupName $HostPoolResourceGroupName | ? name -match $azureVMName
 Remove-AzWvdSessionHost -ResourceGroupName $HostPoolResourceGroupName -HostPoolName $HostPoolName -Name ($SessionHost.name -split '/')[1]
@@ -101,24 +209,11 @@ Write-Output "Installing RD Infra Agent on VM Complete. Exit code=`$sts"
 Write-output `$log
 "@
 
-$VM = get-azvm -VMName $azureVMName
-
-$Script | Out-File ".\Reinstall-AVDAgent-$($vm.Name).ps1"
-
-    # Execute local script on remote VM
 write-output "Execute reinstall script on remote VM"
-$RunCommand = Invoke-AzVMRunCommand -ResourceGroupName $vm.ResourceGroupName -VMName "$AzureVMName" -CommandId 'RunPowerShellScript' -ScriptPath ".\Reinstall-AVDAgent-$($vm.Name).ps1"
-
-#check for errors
-$errors = $RunCommand.Value | ? Code -eq 'ComponentStatus/StdErr/succeeded'
-if ($errors.message) {
-    Throw "Error when reinstalling RD agent. $($errors.message)"
-}
-Write-output "Output from RunCommand:"
-$RunCommand.Value | ? Code -eq 'ComponentStatus/StdOut/succeeded' | select message -ExpandProperty message
+Invoke-SessionHostScript -Script $Script -Label 'Reinstall-AVDAgent' -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName -Location $AzureRegionName -IsAzureLocal:$IsAzureLocal
 
 write-output "Restarting VM after reinstall"
-$vm | Restart-AzVM 
+Restart-SessionHostVm -VMName $AzureVMName -ResourceGroupName $AzureResourceGroupName -IsAzureLocal:$IsAzureLocal
 
 # re-assigning user
 if ($SessionHost.assigneduser) {
