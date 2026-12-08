@@ -131,7 +131,7 @@ try {
         try {
             Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Install language packs -  Attempt: $i ***"   
             Install-Language -Language $LanguageTag -ErrorAction Stop
-            Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default lanhguage - Install language packs -  Installed language $LanguageCode ***"   
+            Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default lanhguage - Install language packs -  Installed language $LanguageTag ***"   
             break
         }
         catch {
@@ -144,6 +144,19 @@ try {
   else {
      Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Language pack for $LanguageTag is installed already***"
   }
+
+  for($i=1; $i -le 5; $i++) {
+      try {
+          Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Copy language settings to welcome screen, system accounts and new users -  Attempt: $i ***"
+          Install-Language -Language $LanguageTag -CopyToSettings -ErrorAction Stop
+          break
+      }
+      catch {
+          Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Copy language settings - Exception occurred***"
+          Write-Host $PSItem.Exception
+          continue
+      }
+  }
   
   Set-systempreferreduilanguage -Language $LanguageTag
   Set-WinSystemLocale -SystemLocale $LanguageTag
@@ -151,12 +164,12 @@ try {
   Set-WinUILanguageOverride -Language $LanguageTag
   
   # Enable language Keyboard for Windows.
-  $userLanguageList = New-WinUserLanguageList -Language $languageCode
+  $userLanguageList = New-WinUserLanguageList -Language $LanguageTag
   $installedUserLanguagesList = Get-WinUserLanguageList
 
-  foreach($language in $installedUserLanguagesList)
+  foreach($installedUserLanguage in $installedUserLanguagesList)
   {
-       $userLanguageList.Add($language.LanguageTag)
+       $userLanguageList.Add($installedUserLanguage.LanguageTag)
   }
 
   Set-WinUserLanguageList -LanguageList $userLanguageList -Force
