@@ -107,54 +107,17 @@ try {
     $GeoID = $languageDetails[1]
   }
 
-  $foundLanguage = $false;
-
-  try {
-    #install language pack in case the provided language is not installed
-    $installedLanguages = Get-InstalledLanguage
-    foreach($languagePack in $installedLanguages) {
-      $languageID = $languagePack.LanguageId
-      if($languageID -eq $LanguageTag) {
-        $foundLanguage = $true
-        break
-      }
-    } 
-  }
-  catch {
-    Write-Host "*** AVD AIB CUSTOMIZER PHASE: Set default Language - Exception occurred while installing language packs***"
-    Write-Host $PSItem.Exception
-  }
-
-  if(-Not $foundLanguage) {
-    # retry in case we hit transient errors
-    for($i=1; $i -le 5; $i++) {
-        try {
-            Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Install language packs -  Attempt: $i ***"   
-            Install-Language -Language $LanguageTag -ErrorAction Stop
-            Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default lanhguage - Install language packs -  Installed language $LanguageTag ***"   
-            break
-        }
-        catch {
-            Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Install language packs - Exception occurred***"
-            Write-Host $PSItem.Exception
-            continue
-        }
-    }
-  }
-  else {
-     Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Language pack for $LanguageTag is installed already***"
-  }
-
   for($i=1; $i -le 5; $i++) {
       try {
-          Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Copy language settings to welcome screen, system accounts and new users -  Attempt: $i ***"
+          Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Install language pack and copy settings to welcome screen, system accounts and new users -  Attempt: $i ***"
           Install-Language -Language $LanguageTag -CopyToSettings -ErrorAction Stop
+          Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Installed language $LanguageTag ***"
           break
       }
       catch {
-          Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Copy language settings - Exception occurred***"
+          Write-Host "*** AVD AIB CUSTOMIZER PHASE : Set default language - Install language pack - Exception occurred***"
           Write-Host $PSItem.Exception
-          continue
+          if($i -lt 5) { Start-Sleep -Seconds (10 * $i) }
       }
   }
   
