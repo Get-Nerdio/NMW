@@ -12,6 +12,11 @@ Supports both Azure VMs and Azure Local session hosts. Azure Local hosts are man
 Az.ConnectedMachine (Arc run commands) and Az.StackHCIVM (VM restart) PowerShell modules.
 Both modules must be available in the Automation Account for the selected runtime.
 
+The agent is reinstalled from the RD Infra Agent installer found on the VM in
+'C:\Program Files\Microsoft RDInfra\'. If the installer is missing, the script fails before the
+agent is uninstalled and leaves the session host unchanged. The script also fails when the
+uninstall or the install returns an error exit code.
+
 This script is compatible with the ARM version of AVD (Spring 2020), and is not compatible with 
 v1 (Fall 2019) Azure WVD.
 
@@ -86,15 +91,16 @@ function Invoke-SessionHostScript {
 
         # Execute local script on remote VM
         Write-Output "${Label}: executing run command on $VMName"
-        $RunCommand = Invoke-AzVMRunCommand -ResourceGroupName $ResourceGroupName -VMName "$VMName" -CommandId 'RunPowerShellScript' -ScriptPath $ScriptPath
+        $RunCommand = Invoke-AzVMRunCommand -ResourceGroupName $ResourceGroupName -VMName "$VMName" -CommandId 'RunPowerShellScript' -ScriptPath $ScriptPath -ErrorAction Stop
+
+        Write-Output "Output from RunCommand:"
+        $RunCommand.Value | ? Code -eq 'ComponentStatus/StdOut/succeeded' | select message -ExpandProperty message
 
         #Check for errors
         $errors = $RunCommand.Value | ? Code -eq 'ComponentStatus/StdErr/succeeded'
         if ($errors.message) {
             Throw "${Label}: error output from run command. $($errors.message)"
         }
-        Write-Output "Output from RunCommand:"
-        $RunCommand.Value | ? Code -eq 'ComponentStatus/StdOut/succeeded' | select message -ExpandProperty message
     }
 }
 
@@ -139,7 +145,15 @@ function Wait-ArcAgentConnected {
     Write-Output "Azure Arc agent is connected"
 }
 
+# msiexec exit codes that mean success: 0, 1641 (restart initiated) and 3010 (restart required)
+$MsiSuccessExitCodes = '0, 1641, 3010'
+
 $Script = @"
+`$AgentInstaller = (Get-ChildItem 'C:\Program Files\Microsoft RDInfra\' -ErrorAction SilentlyContinue | ? name -Match Microsoft.RDInfra.RDAgent.Installer | sort lastwritetime -Descending | select -First 1).fullname
+if (-not `$AgentInstaller) {
+    throw "RD Infra Agent installer was not found in 'C:\Program Files\Microsoft RDInfra\'. The agent was not uninstalled."
+}
+
 `$tempFolder = [environment]::GetEnvironmentVariable('TEMP', 'Machine')
 `$logsFolderName = "NMWLogs"
 `$logsPath = "`$tempFolder\`$logsFolderName"
@@ -159,6 +173,9 @@ Foreach (`$guid in `$AgentGuids) {
     `$avd_uninstall_status = Start-Process -FilePath "msiexec.exe" -ArgumentList "/x `$guid", "/quiet", "/qn", "/norestart", "/passive", "/l* `$wvdAppsLogsPath\RDAgentUninstall.log" -Wait -Passthru
     `$sts = `$avd_uninstall_status.ExitCode
     Write-Output "Uninstalling AVD Agetnt on VM Complete. Exit code=`$sts"
+    if (`$sts -notin $MsiSuccessExitCodes) {
+        throw "Uninstalling AVD Agent on VM failed. Exit code=`$sts"
+    }
     
 }
 "@
@@ -207,6 +224,9 @@ Write-Output "Installing RD Infra Agent on VM `$InstallerPath"
 Write-Output "Installing RD Infra Agent on VM Complete. Exit code=`$sts"
 `$Log = get-content `$wvdAppsLogsPath\RDInfraAgentInstall.log 
 Write-output `$log
+if (`$sts -notin $MsiSuccessExitCodes) {
+    throw "Installing RD Infra Agent on VM failed. Exit code=`$sts"
+}
 "@
 
 write-output "Execute reinstall script on remote VM"
